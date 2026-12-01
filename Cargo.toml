@@ -1,0 +1,24 @@
+[package]
+name = "tornado-api"
+version = "0.1.0"
+edition = "2021"
+description = "Official Rust SDK for Tornado API: send a YouTube or Spotify URL, receive the video or audio file in your own storage."
+license = "MIT"
+homepage = "https://tornadoapi.io"
+documentation = "https://docs.tornadoapi.io"
+repository = "https://github.com/Velys-Software/tornado-rust-sdk"
+readme = "README.md"
+keywords = ["tornado", "youtube", "spotify", "video", "api-client"]
+categories = ["api-bindings", "multimedia::video", "web-programming::http-client"]
+include = ["src/**/*", "examples/**/*", "tests/**/*", "Cargo.toml", "README.md", "LICENSE"]
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6"
