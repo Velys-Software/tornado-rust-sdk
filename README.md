@@ -36,7 +36,7 @@ use tornado_api::{Client, CreateJobRequest, WaitOptions};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::new(std::env::var("TORNADO_API_KEY")?)?;
-    let request = CreateJobRequest::new("https://www.youtube.com/watch?v=dQw4w9WgXcQ").max_resolution("1080");
+    let request = CreateJobRequest::new("https://www.youtube.com/watch?v=VIDEO_ID").max_resolution("1080");
     let created = client.create_job(&request).await?;
     let job_id = created.job_id().ok_or("this URL created a batch of jobs")?;
     let job = client.wait_for_job(job_id, WaitOptions::default()).await?;
@@ -72,7 +72,7 @@ async fn download(client: &Client, url: &str) -> Result<(), tornado_api::Error> 
     match job.status {
         JobStatus::Completed => println!("delivered: {:?}", job.s3_url),
         JobStatus::Warning if job.failure_kind == Some(FailureKind::AgeRestricted) => {
-            println!("age-restricted: resubmit with the cookies of an age-verified account")
+            println!("age-restricted: outcome recorded, not retried")
         }
         _ => println!("{}: {:?} ({:?})", job.status, job.error, job.failure_kind),
     }
@@ -104,8 +104,8 @@ async fn tour(client: &Client) -> Result<(), tornado_api::Error> {
     client.start_batch("batch-uuid").await?;
 
     // Information without downloading.
-    let metadata = client.get_metadata("https://www.youtube.com/watch?v=dQw4w9WgXcQ").await?;
-    let short = client.is_short("https://www.youtube.com/shorts/SXHMnicI6Pg").await?;
+    let metadata = client.get_metadata("https://www.youtube.com/watch?v=VIDEO_ID").await?;
+    let short = client.is_short("https://www.youtube.com/shorts/SHORT_ID").await?;
     let show = client.spotify_show_has_video("11VjrLJfoiNvgjjqov4RWh").await?;
     let usage = client.get_usage().await?;
     println!("{:?} {:?} {} {}", metadata.title, short.video_type, show.has_video, usage.usage_count);
@@ -217,6 +217,10 @@ cargo test
 ```
 
 Tests run against a local mock HTTP server; they never call the real API.
+
+## Content and rights
+
+Only submit content you own, have licensed, or are otherwise authorized to use. A public URL does not grant the right to copy or reuse its content. Use of the API is subject to the [Terms of Service](https://tornadoapi.io/terms) and the [Acceptable Use Policy](https://tornadoapi.io/acceptable-use). Rights holders can report content at [tornadoapi.io/notice-and-takedown](https://tornadoapi.io/notice-and-takedown).
 
 ## License
 
