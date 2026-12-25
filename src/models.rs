@@ -998,6 +998,28 @@ pub struct Failure {
     pub scheduled_start_unix: Option<i64>,
 }
 
+/// Why the file of a `Completed` job does not start at the beginning of the
+/// video (`content_notice`): the start of a live replay could not be retrieved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ContentNotice {
+    /// `beginning_unavailable`.
+    pub code: Option<String>,
+    /// English sentence for humans; read the other fields instead of parsing it.
+    pub message: Option<String>,
+    /// Estimated position in the video, in seconds, at which the file starts.
+    pub estimated_start_seconds: Option<f64>,
+    /// Sequence number of the first segment served by the source (`0` would be
+    /// the beginning of the video).
+    pub first_served_segment: Option<u64>,
+    /// Measured duration of the delivered file, in seconds. Set only when the
+    /// source serves just the end of the live replay.
+    pub delivered_seconds: Option<f64>,
+    /// Duration of the video announced by the source, in seconds. Set with
+    /// `delivered_seconds` only.
+    pub source_duration_seconds: Option<u64>,
+}
+
 /// One delivered file of a multi-clip job (`clip_files`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -1034,6 +1056,8 @@ pub struct Job {
     pub s3_key: Option<String>,
     /// Signed URL of the subtitles.
     pub subtitle_url: Option<String>,
+    /// Set when the file does not start at the beginning of the video; not an error.
+    pub content_notice: Option<ContentNotice>,
     /// Signed URL of the thumbnail.
     pub thumbnail_url: Option<String>,
     /// Error message (`Failed`, `Warning`, `Skipped`).

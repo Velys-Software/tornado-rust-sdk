@@ -12,7 +12,7 @@ async fn create_job_sends_key_user_agent_and_only_set_options() {
     Mock::given(method("POST"))
         .and(path("/jobs"))
         .and(header("x-api-key", KEY))
-        .and(header("user-agent", "tornado-sdk-rust/0.1.0"))
+        .and(header("user-agent", USER_AGENT))
         .and(header("content-type", "application/json"))
         .and(body_json(json!({
             "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",

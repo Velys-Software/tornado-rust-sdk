@@ -12,6 +12,9 @@ use crate::error::ApiError;
 ///   [`retry_job_creation_on_server_error`](Self::retry_job_creation_on_server_error)
 ///   is set: the documentation warns that a `503` can follow a write whose
 ///   acknowledgement was lost, so resubmitting could create duplicate jobs.
+/// * A job-creating request answered with a `2xx` status is never sent again,
+///   whatever the options: [`Error::CreationResponseLost`](crate::Error::CreationResponseLost)
+///   is returned if the end of the response is lost.
 /// * Connection failures (the request never reached the server) are retried
 ///   for every request.
 ///
@@ -31,7 +34,8 @@ pub struct RetryPolicy {
     pub max_backoff: Duration,
     /// Longest `Retry-After` the client accepts to wait for.
     pub max_retry_after: Duration,
-    /// Also retry job-creating requests after a `5xx`, a timeout or a lost connection.
+    /// Also retry job-creating requests after a `5xx`, a timeout or a lost
+    /// connection. This can create duplicate jobs.
     pub retry_job_creation_on_server_error: bool,
 }
 
