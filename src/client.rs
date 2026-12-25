@@ -32,12 +32,14 @@ const MIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Asynchronous client for Tornado API.
 ///
-/// Cheap to clone: clones share one connection pool. The API key is sent in the
+/// Cheap to clone: clones share their connections. The API key is sent in the
 /// `x-api-key` header, marked sensitive, and never appears in `Debug` output or
 /// in errors.
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    /// Used for `POST`: see [`follow_same_method`].
+    http_post: reqwest::Client,
     base_url: Url,
     retry: RetryPolicy,
 }
@@ -126,17 +128,20 @@ impl ClientBuilder {
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
         let base_url = parse_base_url(&self.base_url)?;
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .default_headers(headers)
-            .timeout(self.timeout)
-            .connect_timeout(self.connect_timeout)
-            .redirect(Policy::custom(follow_same_origin))
-            .build()
-            .map_err(|error| Error::Config(format!("could not build the HTTP client: {error}")))?;
+        let http = |redirect| {
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .default_headers(headers.clone())
+                .timeout(self.timeout)
+                .connect_timeout(self.connect_timeout)
+                .redirect(redirect)
+                .build()
+                .map_err(|error| Error::Config(format!("could not build the HTTP client: {error}")))
+        };
 
         Ok(Client {
-            http,
+            http: http(Policy::custom(follow_same_origin))?,
+            http_post: http(Policy::custom(follow_same_method))?,
             base_url,
             retry: self.retry,
         })
@@ -156,6 +161,16 @@ fn follow_same_origin(attempt: Attempt<'_>) -> Action {
         attempt.follow()
     } else {
         attempt.stop()
+    }
+}
+
+/// A `POST` answered with `301`, `302` or `303` would be sent again as a `GET`
+/// without its body, whose answer says nothing about the request.
+fn follow_same_method(attempt: Attempt<'_>) -> Action {
+    if matches!(attempt.status().as_u16(), 301..=303) {
+        attempt.stop()
+    } else {
+        follow_same_origin(attempt)
     }
 }
 
@@ -434,9 +449,14 @@ impl Client {
         replay: Replay,
     ) -> Result<T> {
         let url = self.endpoint(segments);
+        let http = if method == Method::POST {
+            &self.http_post
+        } else {
+            &self.http
+        };
         let mut retry = 0;
         loop {
-            let mut request = self.http.request(method.clone(), url.clone());
+            let mut request = http.request(method.clone(), url.clone());
             if !query.is_empty() {
                 request = request.query(query);
             }
@@ -515,7 +535,9 @@ fn json_body<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 
 /// Rejects identifiers that would change the meaning of the URL path.
 fn check_id(name: &str, value: &str) -> Result<()> {
-    if value.trim().is_empty() || value == "." || value == ".." {
+    // URLs drop tabs and line breaks: ".\n." would end up as "..".
+    let sent = value.replace(['\t', '\n', '\r'], "");
+    if sent.trim().is_empty() || sent == "." || sent == ".." {
         return Err(Error::InvalidRequest(format!(
             "{name} must be a non-empty identifier"
         )));

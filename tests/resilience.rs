@@ -486,3 +486,65 @@ async fn wait_for_job_accepts_an_unlimited_timeout() {
     let job = client(&server).wait_for_job("j", options).await.unwrap();
     assert!(job.is_completed());
 }
+
+#[tokio::test]
+async fn a_post_is_never_turned_into_a_get_by_a_redirect() {
+    for status in [301, 302, 303] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status).insert_header("Location", "/v2/jobs"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"jobs": []})))
+            .mount(&server)
+            .await;
+
+        let error = client(&server)
+            .create_job(&CreateJobRequest::new("https://youtube.com/watch?v=x"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), Some(status), "{error}");
+        assert_eq!(request_count(&server).await, 1);
+        assert!(client(&server).list_jobs(&Default::default()).await.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_that_keeps_the_method_is_followed_with_the_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/jobs"))
+        .respond_with(ResponseTemplate::new(308).insert_header("Location", "/v2/jobs"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v2/jobs"))
+        .and(wiremock::matchers::body_json(json!({"url": "u"})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"job_id": "j"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/jobs/j"))
+        .respond_with(ResponseTemplate::new(301).insert_header("Location", "/v2/jobs/j"))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/v2/jobs/j"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"job_id": "j", "status": "cancelled"})),
+        )
+        .mount(&server)
+        .await;
+
+    let client = client(&server);
+    let created = client
+        .create_job(&CreateJobRequest::new("u"))
+        .await
+        .unwrap();
+    assert_eq!(created.job_id(), Some("j"));
+    assert_eq!(
+        client.cancel_job("j").await.unwrap().status,
+        CancelStatus::Cancelled
+    );
+}

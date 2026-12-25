@@ -1,6 +1,6 @@
 //! Request and response types, named after the documented JSON fields.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::secret::SecretString;
@@ -916,6 +916,9 @@ impl CreateJobResponse {
 pub struct JobCreated {
     /// UUID of the job.
     pub job_id: String,
+    /// Set when a requested conversion will not be applied; not an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reencoding_notice: Option<String>,
 }
 
 /// A batch created from a Spotify show, a YouTube playlist or a channel.
@@ -943,6 +946,9 @@ pub struct BatchCreated {
     pub channel_id: Option<String>,
     /// YouTube channel: uploads playlist ID.
     pub playlist_id: Option<String>,
+    /// Set when a requested conversion will not be applied; not an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reencoding_notice: Option<String>,
 }
 
 impl BatchCreated {
@@ -1085,6 +1091,7 @@ pub struct Job {
     /// File move duration in milliseconds.
     pub file_move_ms: Option<u64>,
     /// Time spent in the queue in milliseconds.
+    #[serde(default, deserialize_with = "non_negative")]
     pub queue_wait_ms: Option<u64>,
     /// File size in bytes (sum of all files for a multi-clip job).
     pub file_size: Option<u64>,
@@ -1148,6 +1155,13 @@ pub struct Job {
     pub extra: Map<String, Value>,
 }
 
+/// The queue wait is a difference between the clocks of two servers: the API can
+/// report it slightly negative, which must not make the whole job unreadable.
+fn non_negative<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    let value = Option::<i64>::deserialize(deserializer)?;
+    Ok(value.map(|value| u64::try_from(value).unwrap_or(0)))
+}
+
 impl Job {
     /// True when the job reached a final status (see [`JobStatus::is_final`]).
     pub fn is_final(&self) -> bool {
@@ -1199,6 +1213,9 @@ pub struct RetryJobResponse {
     pub original_job_id: Option<String>,
     /// Success message.
     pub message: Option<String>,
+    /// Set when a requested conversion will not be applied; not an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reencoding_notice: Option<String>,
 }
 
 /// Response of `POST /jobs/bulk`.
@@ -1215,6 +1232,9 @@ pub struct BulkJobsResponse {
     /// queued; submit them again. Empty when every item was accepted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected_jobs: Vec<usize>,
+    /// Set when a requested conversion will not be applied; not an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reencoding_notice: Option<String>,
 }
 
 /// Response of `GET /batch/{id}`.
