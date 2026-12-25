@@ -1,6 +1,6 @@
 //! Request and response types, named after the documented JSON fields.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::secret::SecretString;
@@ -916,6 +916,9 @@ impl CreateJobResponse {
 pub struct JobCreated {
     /// UUID of the job.
     pub job_id: String,
+    /// Set when a requested conversion will not be applied; not an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reencoding_notice: Option<String>,
 }
 
 /// A batch created from a Spotify show, a YouTube playlist or a channel.
@@ -943,6 +946,9 @@ pub struct BatchCreated {
     pub channel_id: Option<String>,
     /// YouTube channel: uploads playlist ID.
     pub playlist_id: Option<String>,
+    /// Set when a requested conversion will not be applied; not an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reencoding_notice: Option<String>,
 }
 
 impl BatchCreated {
@@ -992,6 +998,28 @@ pub struct Failure {
     pub scheduled_start_unix: Option<i64>,
 }
 
+/// Why the file of a `Completed` job does not start at the beginning of the
+/// video (`content_notice`): the start of a live replay could not be retrieved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ContentNotice {
+    /// `beginning_unavailable`.
+    pub code: Option<String>,
+    /// English sentence for humans; read the other fields instead of parsing it.
+    pub message: Option<String>,
+    /// Estimated position in the video, in seconds, at which the file starts.
+    pub estimated_start_seconds: Option<f64>,
+    /// Sequence number of the first segment served by the source (`0` would be
+    /// the beginning of the video).
+    pub first_served_segment: Option<u64>,
+    /// Measured duration of the delivered file, in seconds. Set only when the
+    /// source serves just the end of the live replay.
+    pub delivered_seconds: Option<f64>,
+    /// Duration of the video announced by the source, in seconds. Set with
+    /// `delivered_seconds` only.
+    pub source_duration_seconds: Option<u64>,
+}
+
 /// One delivered file of a multi-clip job (`clip_files`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -1028,6 +1056,8 @@ pub struct Job {
     pub s3_key: Option<String>,
     /// Signed URL of the subtitles.
     pub subtitle_url: Option<String>,
+    /// Set when the file does not start at the beginning of the video; not an error.
+    pub content_notice: Option<ContentNotice>,
     /// Signed URL of the thumbnail.
     pub thumbnail_url: Option<String>,
     /// Error message (`Failed`, `Warning`, `Skipped`).
@@ -1085,6 +1115,7 @@ pub struct Job {
     /// File move duration in milliseconds.
     pub file_move_ms: Option<u64>,
     /// Time spent in the queue in milliseconds.
+    #[serde(default, deserialize_with = "non_negative")]
     pub queue_wait_ms: Option<u64>,
     /// File size in bytes (sum of all files for a multi-clip job).
     pub file_size: Option<u64>,
@@ -1092,7 +1123,8 @@ pub struct Job {
     pub native_video_codec: Option<String>,
     /// Audio codec of the source stream, for example `mp4a`.
     pub native_audio_codec: Option<String>,
-    /// Download strategy: `native`, `ytdlp` or `cascade`.
+    /// Download path that delivered the file: `primary`, `primary_alt`,
+    /// `fallback_1`, `fallback_2`, `fallback_3` or `other`.
     pub download_strategy: Option<String>,
     /// Total download attempts across strategies.
     pub cascade_total_attempts: Option<u32>,
@@ -1147,6 +1179,13 @@ pub struct Job {
     pub extra: Map<String, Value>,
 }
 
+/// The queue wait is a difference between the clocks of two servers: the API can
+/// report it slightly negative, which must not make the whole job unreadable.
+fn non_negative<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    let value = Option::<i64>::deserialize(deserializer)?;
+    Ok(value.map(|value| u64::try_from(value).unwrap_or(0)))
+}
+
 impl Job {
     /// True when the job reached a final status (see [`JobStatus::is_final`]).
     pub fn is_final(&self) -> bool {
@@ -1198,6 +1237,9 @@ pub struct RetryJobResponse {
     pub original_job_id: Option<String>,
     /// Success message.
     pub message: Option<String>,
+    /// Set when a requested conversion will not be applied; not an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reencoding_notice: Option<String>,
 }
 
 /// Response of `POST /jobs/bulk`.
@@ -1210,6 +1252,13 @@ pub struct BulkJobsResponse {
     pub total_jobs: u64,
     /// IDs of the created jobs.
     pub job_ids: Vec<String>,
+    /// Positions in the submitted `jobs` (from 0) of the items that could not be
+    /// queued; submit them again. Empty when every item was accepted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_jobs: Vec<usize>,
+    /// Set when a requested conversion will not be applied; not an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reencoding_notice: Option<String>,
 }
 
 /// Response of `GET /batch/{id}`.

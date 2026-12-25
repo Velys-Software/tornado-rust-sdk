@@ -5,12 +5,16 @@ use crate::error::ApiError;
 /// When and how the client retries a request.
 ///
 /// * `429` is retried for every request: the API rejects it before doing any work.
-/// * `5xx` and client-side timeouts are retried for reads, cancellations and
-///   batch operations. They are **not** retried for requests that create jobs
-///   (`POST /jobs`, `POST /jobs/bulk`, `POST /jobs/{id}/retry`) unless
+/// * `5xx`, client-side timeouts and connections lost before the end of the
+///   response are retried for reads, cancellations and batch operations. They
+///   are **not** retried for requests that create jobs (`POST /jobs`,
+///   `POST /jobs/bulk`, `POST /jobs/{id}/retry`) unless
 ///   [`retry_job_creation_on_server_error`](Self::retry_job_creation_on_server_error)
 ///   is set: the documentation warns that a `503` can follow a write whose
 ///   acknowledgement was lost, so resubmitting could create duplicate jobs.
+/// * A job-creating request answered with a `2xx` status is never sent again,
+///   whatever the options: [`Error::CreationResponseLost`](crate::Error::CreationResponseLost)
+///   is returned if the end of the response is lost.
 /// * Connection failures (the request never reached the server) are retried
 ///   for every request.
 ///
@@ -30,7 +34,8 @@ pub struct RetryPolicy {
     pub max_backoff: Duration,
     /// Longest `Retry-After` the client accepts to wait for.
     pub max_retry_after: Duration,
-    /// Also retry job-creating requests after a `5xx` or a timeout.
+    /// Also retry job-creating requests after a `5xx`, a timeout or a lost
+    /// connection. This can create duplicate jobs.
     pub retry_job_creation_on_server_error: bool,
 }
 
@@ -141,7 +146,9 @@ impl RetryPolicy {
         if retry >= self.max_retries {
             return None;
         }
-        let retryable = error.is_connect() || (error.is_timeout() && self.replay_allowed(replay));
+        // A request that could not be built, or redirected in a loop, fails again.
+        let transient = !error.is_builder() && !error.is_redirect();
+        let retryable = error.is_connect() || (transient && self.replay_allowed(replay));
         retryable.then(|| self.backoff(retry))
     }
 }

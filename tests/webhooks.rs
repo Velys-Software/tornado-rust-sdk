@@ -124,6 +124,13 @@ fn per_job_events_from_the_documentation() {
         "title": "My Video Title",
         "description": null,
         "release_date": "2026-01-19T06:00:00Z",
+        "channel": "My Channel",
+        "content_notice": {
+            "code": "beginning_unavailable",
+            "message": "The file starts at about 1764 s into the video instead of 0 s.",
+            "estimated_start_seconds": 1764.0,
+            "first_served_segment": 1764
+        },
         "subtitle_key": "videos/my-video.en.vtt",
         "subtitle_url": null,
         "clip_files": [{"clip_start": "0", "clip_end": "5", "s3_key": "k", "s3_url": "u", "file_size": 10}]
@@ -134,7 +141,10 @@ fn per_job_events_from_the_documentation() {
     assert_eq!(event.key.as_deref(), Some("videos/my-video.mp4"));
     assert_eq!(event.s3_url, None);
     assert_eq!(event.clip_files.unwrap()[0].file_size, Some(10));
-    assert!(!event.extra.contains_key("type"));
+    assert_eq!(event.channel.as_deref(), Some("My Channel"));
+    let notice = event.content_notice.unwrap();
+    assert_eq!(notice.estimated_start_seconds, Some(1764.0));
+    assert!(event.extra.is_empty(), "{:?}", event.extra);
 
     let warning = parse(json!({
         "type": "job_warning",

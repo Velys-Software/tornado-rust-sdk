@@ -6,7 +6,7 @@ your own storage (S3-compatible, Azure Blob, Google Cloud Storage, Alibaba OSS).
 
 - Asynchronous, built on `reqwest` with `rustls`.
 - Typed requests and responses, typed errors (HTTP status, code, message).
-- Retries with increasing waits on `429` and `5xx`, honouring `Retry-After`.
+- Automatic retries that never create a job twice by default.
 - Polling helper with a maximum waiting time.
 - Webhook helpers: organization key check, signature header parsing, typed events.
 - The API key is never written to `Debug` output or error messages.
@@ -20,11 +20,11 @@ Add the crate as a Git dependency in `Cargo.toml`:
 
 ```toml
 [dependencies]
-tornado-api = { git = "https://github.com/Velys-Software/tornado-rust-sdk", tag = "v0.1.0" }
+tornado-api = { git = "https://github.com/Velys-Software/tornado-rust-sdk", tag = "v0.1.1" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Or with Cargo: `cargo add tornado-api --git https://github.com/Velys-Software/tornado-rust-sdk --tag v0.1.0`.
+Or with Cargo: `cargo add tornado-api --git https://github.com/Velys-Software/tornado-rust-sdk --tag v0.1.1`.
 
 Registry package coming soon.
 
@@ -80,22 +80,61 @@ async fn download(client: &Client, url: &str) -> Result<(), tornado_api::Error> 
 }
 ```
 
+## Creating many jobs
+
+A bulk request creates up to 100 jobs sharing the same options. Some items can
+be refused while the others are created: `rejected_jobs` gives their positions,
+and only those must be sent again.
+
+```rust,no_run
+use tornado_api::{BulkJobsRequest, Client};
+
+async fn import(client: &Client) -> Result<Vec<String>, tornado_api::Error> {
+    let request = BulkJobsRequest::new(["https://youtu.be/a", "https://youtu.be/b"]).folder("imports");
+    let created = client.create_bulk_jobs(&request).await?;
+    let mut job_ids = created.job_ids;
+
+    if !created.rejected_jobs.is_empty() {
+        let mut again = request.clone();
+        again.jobs = created.rejected_jobs.iter().map(|&position| request.jobs[position].clone()).collect();
+        let second = client.create_bulk_jobs(&again).await?;
+        job_ids.extend(second.job_ids);
+        // Positions in `again.jobs`, this time.
+        println!("still refused: {:?}", second.rejected_jobs);
+    }
+    Ok(job_ids)
+}
+```
+
+A playlist, a channel or a Spotify show is a single `create_job` call, which
+answers once every item is listed. For a large one this can take minutes: raise
+the client `timeout` (60 seconds by default). Beyond about 2 minutes a gateway
+can answer `5xx` while the batch is still created, so look for it with
+`list_jobs` before sending the request again.
+
+```rust,no_run
+use std::time::Duration;
+use tornado_api::{Client, CreateJobRequest};
+
+async fn channel(api_key: &str) -> Result<(), tornado_api::Error> {
+    let client = Client::builder(api_key).timeout(Duration::from_secs(120)).build()?;
+    let created = client.create_job(&CreateJobRequest::new("https://www.youtube.com/@CHANNEL")).await?;
+    println!("batch {:?} with {} jobs", created.batch_id(), created.job_ids().len());
+    Ok(())
+}
+```
+
 ## Other operations
 
 ```rust,no_run
-use tornado_api::{BatchRename, BulkJobsRequest, Client, JobStatus, ListJobsParams};
+use tornado_api::{BatchRename, Client, JobStatus, ListJobsParams};
 
 async fn tour(client: &Client) -> Result<(), tornado_api::Error> {
-    // Up to 100 URLs sharing the same options, in one HTTP request.
-    let bulk = client
-        .create_bulk_jobs(&BulkJobsRequest::new(["https://youtu.be/a", "https://youtu.be/b"]).folder("imports"))
-        .await?;
-
     let failed = client.list_jobs(&ListJobsParams::default().status(JobStatus::Failed).limit(50)).await?;
     for job in &failed.jobs {
         client.retry_job(&job.id).await?;
     }
-    client.cancel_job(&bulk.job_ids[0]).await?;
+    client.cancel_job("job-uuid").await?;
 
     // Batches created from a Spotify show, a playlist or a channel.
     let batch = client.get_batch("batch-uuid").await?;
@@ -140,11 +179,14 @@ The default `RetryPolicy` retries up to 3 times:
 
 - `429` is retried for every request, after the `Retry-After` delay when the
   server gives one, otherwise after 0.5 s, 1 s, 2 s… (capped at 30 s).
-- `5xx` and client-side timeouts are retried for reads, cancellations and
-  batch operations. Requests that create jobs (`create_job`,
-  `create_bulk_jobs`, `retry_job`) are not retried after a `5xx` or a timeout,
-  because the job may already exist; enable
+- `5xx`, lost connections and client-side timeouts are retried for reads,
+  cancellations and batch operations. Requests that create jobs (`create_job`,
+  `create_bulk_jobs`, `retry_job`) are not retried after a `5xx`, a lost
+  connection or a timeout, because the job may already exist; enable
   `RetryPolicy::retry_job_creation_on_server_error` to change this.
+- A creation that the API confirmed is never sent again. If its response is cut
+  before the ID arrives, the error is `Error::CreationResponseLost`: find the
+  job with `list_jobs`.
 - If the server asks to wait longer than `max_retry_after` (60 s), the error is
   returned instead.
 
@@ -214,6 +256,7 @@ event type and job ID (or batch ID).
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
 
 Tests run against a local mock HTTP server; they never call the real API.
