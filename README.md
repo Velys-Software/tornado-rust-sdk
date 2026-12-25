@@ -140,10 +140,10 @@ The default `RetryPolicy` retries up to 3 times:
 
 - `429` is retried for every request, after the `Retry-After` delay when the
   server gives one, otherwise after 0.5 s, 1 s, 2 s… (capped at 30 s).
-- `5xx` and client-side timeouts are retried for reads, cancellations and
-  batch operations. Requests that create jobs (`create_job`,
-  `create_bulk_jobs`, `retry_job`) are not retried after a `5xx` or a timeout,
-  because the job may already exist; enable
+- `5xx`, lost connections and client-side timeouts are retried for reads,
+  cancellations and batch operations. Requests that create jobs (`create_job`,
+  `create_bulk_jobs`, `retry_job`) are not retried after a `5xx`, a lost
+  connection or a timeout, because the job may already exist; enable
   `RetryPolicy::retry_job_creation_on_server_error` to change this.
 - If the server asks to wait longer than `max_retry_after` (60 s), the error is
   returned instead.

@@ -2,7 +2,8 @@ use std::fmt;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE, RETRY_AFTER};
-use reqwest::{Method, Url};
+use reqwest::redirect::{Action, Attempt, Policy};
+use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::time::Instant;
@@ -26,6 +27,7 @@ pub const USER_AGENT: &str = concat!("tornado-sdk-rust/", env!("CARGO_PKG_VERSIO
 const API_KEY_HEADER: &str = "x-api-key";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REDIRECTS: usize = 10;
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Asynchronous client for Tornado API.
@@ -129,6 +131,7 @@ impl ClientBuilder {
             .default_headers(headers)
             .timeout(self.timeout)
             .connect_timeout(self.connect_timeout)
+            .redirect(Policy::custom(follow_same_origin))
             .build()
             .map_err(|error| Error::Config(format!("could not build the HTTP client: {error}")))?;
 
@@ -137,6 +140,22 @@ impl ClientBuilder {
             base_url,
             retry: self.retry,
         })
+    }
+}
+
+/// Every followed redirect carries the API key: only the origin the key was given
+/// for may receive it, or the same host once upgraded to HTTPS. Otherwise the
+/// redirect itself is returned, as an [`ApiError`].
+fn follow_same_origin(attempt: Attempt<'_>) -> Action {
+    let from = &attempt.previous()[0];
+    let to = attempt.url();
+    let upgraded =
+        from.scheme() == "http" && to.scheme() == "https" && to.host_str() == from.host_str();
+    let trusted = upgraded || to.origin() == from.origin();
+    if trusted && attempt.previous().len() <= MAX_REDIRECTS {
+        attempt.follow()
+    } else {
+        attempt.stop()
     }
 }
 
@@ -252,21 +271,24 @@ impl Client {
     pub async fn wait_for_job(&self, job_id: &str, options: WaitOptions) -> Result<Job> {
         check_id("job_id", job_id)?;
         let interval = options.poll_interval.max(MIN_POLL_INTERVAL);
-        let deadline = Instant::now() + options.timeout;
+        // `None`: too far away to be represented, so there is no deadline.
+        let deadline = Instant::now().checked_add(options.timeout);
         loop {
             let job = self.get_job(job_id).await?;
             if job.is_final() {
                 return Ok(job);
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let remaining = deadline.map_or(interval, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            if remaining.is_zero() {
                 return Err(Error::WaitTimeout {
                     job_id: job_id.to_owned(),
                     last_status: job.status,
                     timeout: options.timeout,
                 });
             }
-            tokio::time::sleep(interval.min(deadline - now)).await;
+            tokio::time::sleep(interval.min(remaining)).await;
         }
     }
 
@@ -424,24 +446,20 @@ impl Client {
                     .body(body.clone());
             }
 
-            let wait = match request.send().await {
-                Ok(response) => {
-                    let status = response.status();
+            let wait = match exchange(request).await {
+                Ok(Reply {
+                    status,
+                    retry_after,
+                    body,
+                }) => {
                     if status.is_success() {
-                        let bytes = response.bytes().await.map_err(Error::Transport)?;
-                        return serde_json::from_slice(&bytes).map_err(|source| Error::Decode {
+                        return serde_json::from_slice(&body).map_err(|source| Error::Decode {
                             endpoint: format!("{method} {}", url.path()),
                             status: status.as_u16(),
                             source,
                         });
                     }
-                    let retry_after = response
-                        .headers()
-                        .get(RETRY_AFTER)
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(parse_retry_after);
-                    let bytes = response.bytes().await.unwrap_or_default();
-                    let error = ApiError::from_parts(status.as_u16(), retry_after, &bytes);
+                    let error = ApiError::from_parts(status.as_u16(), retry_after, &body);
                     match self.retry.delay_after_response(&error, retry, replay) {
                         Some(wait) => wait,
                         None => return Err(error.into()),
@@ -459,6 +477,34 @@ impl Client {
             retry += 1;
         }
     }
+}
+
+struct Reply {
+    status: StatusCode,
+    retry_after: Option<Duration>,
+    body: Vec<u8>,
+}
+
+/// Sends one request and reads its whole response.
+async fn exchange(request: RequestBuilder) -> reqwest::Result<Reply> {
+    let response = request.send().await?;
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_retry_after);
+    let body = match response.bytes().await {
+        Ok(body) => body.into(),
+        // The status of an error is enough to report it.
+        Err(_) if !status.is_success() => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    Ok(Reply {
+        status,
+        retry_after,
+        body,
+    })
 }
 
 fn json_body<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {

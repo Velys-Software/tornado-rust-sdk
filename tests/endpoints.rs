@@ -355,7 +355,8 @@ async fn bulk_jobs() {
         .and(body_json(json!({
             "jobs": [
                 {"url": "https://youtube.com/watch?v=video1", "filename": "my-first-video"},
-                {"url": "https://youtube.com/watch?v=video2"}
+                {"url": "https://youtube.com/watch?v=video2"},
+                {"url": "https://youtube.com/watch?v=video3"}
             ],
             "folder": "my-downloads",
             "format": "mp4",
@@ -365,7 +366,8 @@ async fn bulk_jobs() {
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "batch_id": "bulk-1",
             "total_jobs": 2,
-            "job_ids": ["j1", "j2"]
+            "job_ids": ["j1", "j2"],
+            "rejected_jobs": [2]
         })))
         .expect(1)
         .mount(&server)
@@ -374,6 +376,7 @@ async fn bulk_jobs() {
     let request = BulkJobsRequest::new([
         BulkJob::new("https://youtube.com/watch?v=video1").filename("my-first-video"),
         BulkJob::from("https://youtube.com/watch?v=video2"),
+        BulkJob::from("https://youtube.com/watch?v=video3"),
     ])
     .folder("my-downloads")
     .format("mp4")
@@ -382,6 +385,7 @@ async fn bulk_jobs() {
     let response = client(&server).create_bulk_jobs(&request).await.unwrap();
     assert_eq!(response.total_jobs, 2);
     assert_eq!(response.job_ids, ["j1", "j2"]);
+    assert_eq!(response.rejected_jobs, [2]);
 }
 
 #[tokio::test]

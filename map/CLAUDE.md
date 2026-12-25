@@ -18,19 +18,19 @@ Relevés sur `main` le 2026-12-05. Univers : `live` actif, `leftover` résiduel,
 
 | Concept | Ce que c'est | Univers | Source |
 |---|---|---|---|
-| client | Point d'entrée : clé API, URL de base, délais | live | `src/client.rs:37`, `:204` |
-| client-options | Options de construction (URL, délai, nouvelles tentatives) | live | `src/client.rs:55`, `:98`, `:111` |
-| create-job | Création d'un job et ses options (format, résolution, découpe, live, destination) | live | `src/client.rs:227`, `src/models.rs:553`, `:880` |
-| job | Job renvoyé par l'API, avec son statut et ses fichiers | live | `src/models.rs:1017`, `src/client.rs:240` |
+| client | Point d'entrée : clé API, URL de base, délais | live | `src/client.rs:39`, `:223` |
+| client-options | Options de construction (URL, délai, nouvelles tentatives) | live | `src/client.rs:57`, `:100`, `:113` |
+| create-job | Création d'un job et ses options (format, résolution, découpe, live, destination) | live | `src/client.rs:246`, `src/models.rs:553`, `:880` |
+| job | Job renvoyé par l'API, avec son statut et ses fichiers | live | `src/models.rs:1017`, `src/client.rs:259` |
 | job-status | Statuts d'un job et statuts terminaux | live | `src/models.rs:109`, `:129` |
-| wait | Attente d'un job ou d'un lot jusqu'à un statut terminal | live | `src/client.rs:159`, `:252` |
-| bulk | Création de plusieurs jobs en une requête | live | `src/client.rs:306`, `src/models.rs:724` |
-| batch | Lot : lecture, renommage, démarrage | live | `src/client.rs:321`, `:328`, `:347`, `src/models.rs:1218` |
-| metadata | Métadonnées d'une URL, Short YouTube, vidéo d'émission Spotify | live | `src/client.rs:362`, `:369`, `:376`, `src/models.rs:1284` |
-| usage | Consommation du compte | live | `src/client.rs:391`, `src/models.rs:1354` |
+| wait | Attente d'un job ou d'un lot jusqu'à un statut terminal | live | `src/client.rs:178`, `:271` |
+| bulk | Création de plusieurs jobs en une requête | live | `src/client.rs:328`, `src/models.rs:724` |
+| batch | Lot : lecture, renommage, démarrage | live | `src/client.rs:343`, `:350`, `:369`, `src/models.rs:1223` |
+| metadata | Métadonnées d'une URL, Short YouTube, vidéo d'émission Spotify | live | `src/client.rs:384`, `:391`, `:398`, `src/models.rs:1289` |
+| usage | Consommation du compte | live | `src/client.rs:413`, `src/models.rs:1359` |
 | storage | Destination de stockage portée par le job ou par le compte | live | `src/models.rs:300` |
 | errors | Hiérarchie des erreurs par statut HTTP | live | `src/error.rs:16`, `:98` |
-| retry | Nouvelles tentatives sur 429 et 5xx | live | `src/retry.rs:24` |
+| retry | Nouvelles tentatives sur 429 et 5xx | live | `src/retry.rs:25` |
 | secret | Clé masquée dans les journaux et l'affichage | live | `src/secret.rs:11` |
 | webhook | Vérification et lecture des webhooks | live | `src/webhook.rs:70`, `:92`, `:142`, `:168`, `:195` |
 

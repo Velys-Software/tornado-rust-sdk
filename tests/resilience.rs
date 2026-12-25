@@ -2,6 +2,10 @@
 
 mod common;
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{client, client_with, fast_retry, request_count, KEY};
@@ -376,4 +380,109 @@ fn invalid_configuration_is_rejected_without_echoing_the_key() {
         .unwrap_err();
     assert!(matches!(error, Error::Config(_)));
     assert!(Client::builder(KEY).base_url("not a url").build().is_err());
+}
+
+/// A server that closes each of the first `lost` connections after `partial`,
+/// then answers `200` with a completed job. Returns its URL and a request counter.
+fn flaky_server(lost: usize, partial: &'static str) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            if counter.fetch_add(1, Ordering::SeqCst) < lost {
+                stream.write_all(partial.as_bytes()).unwrap();
+                continue;
+            }
+            let body = job_body("Completed").to_string();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all((head + &body).as_bytes()).unwrap();
+        }
+    });
+    (url, requests)
+}
+
+#[tokio::test]
+async fn reads_survive_a_connection_lost_before_the_end_of_the_response() {
+    for partial in ["", "HTTP/1.1 200 OK\r\ncontent-length: 50\r\n\r\n{"] {
+        let (url, requests) = flaky_server(2, partial);
+        let client = Client::builder(KEY)
+            .base_url(url)
+            .retry_policy(fast_retry())
+            .build()
+            .unwrap();
+        let job = client.get_job("j").await.unwrap();
+        assert!(job.is_completed());
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
+}
+
+#[tokio::test]
+async fn job_creation_is_not_replayed_after_a_lost_connection() {
+    let (url, requests) = flaky_server(1, "");
+    let client = Client::builder(KEY)
+        .base_url(url)
+        .retry_policy(fast_retry())
+        .build()
+        .unwrap();
+    let error = client
+        .create_job(&CreateJobRequest::new("https://youtube.com/watch?v=x"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Transport(_)));
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_api_key_does_not_follow_a_redirect_to_another_origin() {
+    let other = MockServer::start().await;
+    Mock::given(path("/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(usage_body()))
+        .mount(&other)
+        .await;
+    let port = other.address().port();
+    for host in ["localhost", "127.0.0.1"] {
+        let server = MockServer::start().await;
+        let target = format!("http://{host}:{port}/usage");
+        Mock::given(path("/usage"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", target))
+            .mount(&server)
+            .await;
+
+        let error = client(&server).get_usage().await.unwrap_err();
+        assert_eq!(error.status(), Some(302));
+    }
+    assert_eq!(request_count(&other).await, 0);
+}
+
+#[tokio::test]
+async fn a_redirect_on_the_same_host_is_followed() {
+    let server = MockServer::start().await;
+    Mock::given(path("/usage"))
+        .respond_with(ResponseTemplate::new(308).insert_header("Location", "/v2/usage"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/v2/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(usage_body()))
+        .mount(&server)
+        .await;
+    assert_eq!(client(&server).get_usage().await.unwrap().usage_count, 1);
+}
+
+#[tokio::test]
+async fn wait_for_job_accepts_an_unlimited_timeout() {
+    let server = MockServer::start().await;
+    Mock::given(path("/jobs/j"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(job_body("Completed")))
+        .mount(&server)
+        .await;
+    let options = WaitOptions::default().timeout(Duration::MAX);
+    let job = client(&server).wait_for_job("j", options).await.unwrap();
+    assert!(job.is_completed());
 }

@@ -1092,7 +1092,8 @@ pub struct Job {
     pub native_video_codec: Option<String>,
     /// Audio codec of the source stream, for example `mp4a`.
     pub native_audio_codec: Option<String>,
-    /// Download strategy: `native`, `ytdlp` or `cascade`.
+    /// Download path that delivered the file: `primary`, `primary_alt`,
+    /// `fallback_1`, `fallback_2`, `fallback_3` or `other`.
     pub download_strategy: Option<String>,
     /// Total download attempts across strategies.
     pub cascade_total_attempts: Option<u32>,
@@ -1210,6 +1211,10 @@ pub struct BulkJobsResponse {
     pub total_jobs: u64,
     /// IDs of the created jobs.
     pub job_ids: Vec<String>,
+    /// Positions in the submitted `jobs` (from 0) of the items that could not be
+    /// queued; submit them again. Empty when every item was accepted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_jobs: Vec<usize>,
 }
 
 /// Response of `GET /batch/{id}`.
