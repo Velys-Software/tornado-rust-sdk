@@ -1,5 +1,7 @@
 # Tornado API Rust SDK
 
+Every method, option and default: [REFERENCE.md](https://github.com/Velys-Software/tornado-rust-sdk/blob/main/REFERENCE.md).
+
 Official Rust client for [Tornado API](https://tornadoapi.io). Send a YouTube or
 Spotify URL; Tornado API downloads the video or audio and delivers the file to
 your own storage (S3-compatible, Azure Blob, Google Cloud Storage, Alibaba OSS).
