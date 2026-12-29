@@ -12,7 +12,7 @@ async fn create_job_sends_key_user_agent_and_only_set_options() {
     Mock::given(method("POST"))
         .and(path("/jobs"))
         .and(header("x-api-key", KEY))
-        .and(header("user-agent", "tornado-sdk-rust/0.1.0"))
+        .and(header("user-agent", USER_AGENT))
         .and(header("content-type", "application/json"))
         .and(body_json(json!({
             "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
@@ -355,7 +355,8 @@ async fn bulk_jobs() {
         .and(body_json(json!({
             "jobs": [
                 {"url": "https://youtube.com/watch?v=video1", "filename": "my-first-video"},
-                {"url": "https://youtube.com/watch?v=video2"}
+                {"url": "https://youtube.com/watch?v=video2"},
+                {"url": "https://youtube.com/watch?v=video3"}
             ],
             "folder": "my-downloads",
             "format": "mp4",
@@ -365,7 +366,8 @@ async fn bulk_jobs() {
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "batch_id": "bulk-1",
             "total_jobs": 2,
-            "job_ids": ["j1", "j2"]
+            "job_ids": ["j1", "j2"],
+            "rejected_jobs": [2]
         })))
         .expect(1)
         .mount(&server)
@@ -374,6 +376,7 @@ async fn bulk_jobs() {
     let request = BulkJobsRequest::new([
         BulkJob::new("https://youtube.com/watch?v=video1").filename("my-first-video"),
         BulkJob::from("https://youtube.com/watch?v=video2"),
+        BulkJob::from("https://youtube.com/watch?v=video3"),
     ])
     .folder("my-downloads")
     .format("mp4")
@@ -382,6 +385,7 @@ async fn bulk_jobs() {
     let response = client(&server).create_bulk_jobs(&request).await.unwrap();
     assert_eq!(response.total_jobs, 2);
     assert_eq!(response.job_ids, ["j1", "j2"]);
+    assert_eq!(response.rejected_jobs, [2]);
 }
 
 #[tokio::test]
@@ -643,4 +647,103 @@ async fn base_url_with_trailing_slash() {
         .build()
         .unwrap();
     client.get_usage().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_job_picked_up_before_its_creation_time_is_still_readable() {
+    let server = MockServer::start().await;
+    Mock::given(path("/jobs/j"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "j", "url": "u", "status": "Completed", "queue_wait_ms": -3
+        })))
+        .mount(&server)
+        .await;
+
+    let job = client(&server).get_job("j").await.unwrap();
+    assert!(job.is_completed());
+    assert_eq!(job.queue_wait_ms, Some(0));
+
+    for (body, expected) in [
+        (
+            json!({"id": "j", "status": "Completed", "queue_wait_ms": 450}),
+            Some(450),
+        ),
+        (
+            json!({"id": "j", "status": "Completed", "queue_wait_ms": null}),
+            None,
+        ),
+        (json!({"id": "j", "status": "Completed"}), None),
+    ] {
+        let job: Job = serde_json::from_value(body).unwrap();
+        assert_eq!(job.queue_wait_ms, expected);
+    }
+}
+
+#[tokio::test]
+async fn the_reencoding_notice_of_creation_responses_is_kept() {
+    let server = MockServer::start().await;
+    let notice = "Re-encoding requires a paid plan.";
+    for (route, body) in [
+        ("/jobs", json!({"job_id": "j"})),
+        (
+            "/jobs/bulk",
+            json!({"batch_id": "b", "total_jobs": 1, "job_ids": ["j"]}),
+        ),
+        ("/jobs/j/retry", json!({"job_id": "k"})),
+    ] {
+        let mut body = body;
+        body["reencoding_notice"] = json!(notice);
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(201).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+
+    let client = client(&server);
+    let created = client
+        .create_job(&CreateJobRequest::new("u").format("mp3"))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&created).unwrap()["reencoding_notice"],
+        notice
+    );
+    let bulk = client
+        .create_bulk_jobs(&BulkJobsRequest::new(["u"]).format("mp3"))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&bulk).unwrap()["reencoding_notice"],
+        notice
+    );
+    let retried = client.retry_job("j").await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&retried).unwrap()["reencoding_notice"],
+        notice
+    );
+
+    let batch: CreateJobResponse =
+        serde_json::from_value(json!({"batch_id": "b", "reencoding_notice": notice})).unwrap();
+    assert_eq!(
+        serde_json::to_value(&batch).unwrap()["reencoding_notice"],
+        notice
+    );
+}
+
+#[tokio::test]
+async fn identifiers_that_become_dots_once_in_the_url_are_rejected() {
+    let server = MockServer::start().await;
+    let client = client(&server);
+    for id in [".\n.", "..\r\n", ".\t", "\n."] {
+        assert!(matches!(
+            client.cancel_job(id).await,
+            Err(Error::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            client.retry_job(id).await,
+            Err(Error::InvalidRequest(_))
+        ));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

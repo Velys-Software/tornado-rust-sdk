@@ -1,17 +1,19 @@
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE, RETRY_AFTER};
-use reqwest::{Method, Url};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE, LOCATION, RETRY_AFTER};
+use reqwest::redirect::{Action, Attempt, Policy};
+use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::time::Instant;
 
 use crate::error::{parse_retry_after, ApiError, Error, Result};
 use crate::models::{
-    Batch, BatchRename, BulkJobsRequest, BulkJobsResponse, CancelJobResponse, CreateJobRequest,
-    CreateJobResponse, IsShortResponse, Job, JobList, ListJobsParams, Metadata,
-    RenameBatchJobsResponse, RetryJobResponse, SpotifyHasVideoResponse, StartBatchResponse, Usage,
+    Batch, BatchRename, BulkJobsRequest, BulkJobsResponse, CancelJobResponse, CancelStatus,
+    CreateJobRequest, CreateJobResponse, IsShortResponse, Job, JobList, JobStatus, ListJobsParams,
+    Metadata, RenameBatchJobsResponse, RetryJobResponse, SpotifyHasVideoResponse,
+    StartBatchResponse, Usage,
 };
 use crate::retry::{Replay, RetryPolicy};
 use crate::secret::SecretString;
@@ -26,16 +28,19 @@ pub const USER_AGENT: &str = concat!("tornado-sdk-rust/", env!("CARGO_PKG_VERSIO
 const API_KEY_HEADER: &str = "x-api-key";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REDIRECTS: usize = 10;
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Asynchronous client for Tornado API.
 ///
-/// Cheap to clone: clones share one connection pool. The API key is sent in the
+/// Cheap to clone: clones share their connections. The API key is sent in the
 /// `x-api-key` header, marked sensitive, and never appears in `Debug` output or
 /// in errors.
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    /// Used for `POST`: see [`follow_same_method`].
+    http_post: reqwest::Client,
     base_url: Url,
     retry: RetryPolicy,
 }
@@ -79,7 +84,8 @@ impl ClientBuilder {
     }
 
     /// Maximum duration of one HTTP attempt, from sending the request to
-    /// reading the whole response. Default: 60 seconds.
+    /// reading the whole response. Default: 60 seconds. Raise it to create
+    /// large batches: see [`Client::create_job`].
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -124,19 +130,53 @@ impl ClientBuilder {
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
         let base_url = parse_base_url(&self.base_url)?;
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .default_headers(headers)
-            .timeout(self.timeout)
-            .connect_timeout(self.connect_timeout)
-            .build()
-            .map_err(|error| Error::Config(format!("could not build the HTTP client: {error}")))?;
+        let http = |redirect| {
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .default_headers(headers.clone())
+                .timeout(self.timeout)
+                .connect_timeout(self.connect_timeout)
+                .redirect(redirect)
+                .build()
+                .map_err(|error| Error::Config(format!("could not build the HTTP client: {error}")))
+        };
 
         Ok(Client {
-            http,
+            http: http(Policy::custom(follow_same_origin))?,
+            http_post: http(Policy::custom(follow_same_method))?,
             base_url,
             retry: self.retry,
         })
+    }
+}
+
+/// Whether the API key given for `from` may be sent to `to`: only to the same
+/// origin, or to the same host once upgraded to HTTPS.
+fn may_receive_key(from: &Url, to: &Url) -> bool {
+    let upgraded =
+        from.scheme() == "http" && to.scheme() == "https" && to.host_str() == from.host_str();
+    upgraded || to.origin() == from.origin()
+}
+
+/// Every followed redirect carries the API key. A refused redirect is returned
+/// as an [`ApiError`].
+fn follow_same_origin(attempt: Attempt<'_>) -> Action {
+    if !may_receive_key(&attempt.previous()[0], attempt.url()) {
+        attempt.stop()
+    } else if attempt.previous().len() > MAX_REDIRECTS {
+        attempt.error("too many redirects")
+    } else {
+        attempt.follow()
+    }
+}
+
+/// A `POST` answered with `301`, `302` or `303` would be sent again as a `GET`
+/// without its body, whose answer says nothing about the request.
+fn follow_same_method(attempt: Attempt<'_>) -> Action {
+    if matches!(attempt.status().as_u16(), 301..=303) {
+        attempt.stop()
+    } else {
+        follow_same_origin(attempt)
     }
 }
 
@@ -220,10 +260,14 @@ impl Client {
     /// `POST /jobs`: creates a job, or a batch when the URL is a Spotify show,
     /// a genuine YouTube playlist or a channel.
     ///
-    /// Not retried after a `5xx` or a timeout unless
-    /// [`RetryPolicy::retry_job_creation_on_server_error`] is set: the job may
-    /// have been created. Check with [`list_jobs`](Self::list_jobs) before
-    /// submitting again.
+    /// Listing a large playlist, channel or show can take minutes, and the API
+    /// answers only once it is done: raise [`ClientBuilder::timeout`]. Beyond
+    /// about 2 minutes a gateway can answer `5xx` while the batch is still
+    /// created.
+    ///
+    /// After a `5xx`, a timeout or a lost connection, look for the job or the
+    /// batch with [`list_jobs`](Self::list_jobs) before submitting again.
+    /// [`RetryPolicy`] says when the client itself sends a request again.
     pub async fn create_job(&self, request: &CreateJobRequest) -> Result<CreateJobResponse> {
         let body = json_body(request)?;
         self.send(
@@ -252,21 +296,24 @@ impl Client {
     pub async fn wait_for_job(&self, job_id: &str, options: WaitOptions) -> Result<Job> {
         check_id("job_id", job_id)?;
         let interval = options.poll_interval.max(MIN_POLL_INTERVAL);
-        let deadline = Instant::now() + options.timeout;
+        // `None`: too far away to be represented, so there is no deadline.
+        let deadline = Instant::now().checked_add(options.timeout);
         loop {
             let job = self.get_job(job_id).await?;
             if job.is_final() {
                 return Ok(job);
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let remaining = deadline.map_or(interval, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            if remaining.is_zero() {
                 return Err(Error::WaitTimeout {
                     job_id: job_id.to_owned(),
                     last_status: job.status,
                     timeout: options.timeout,
                 });
             }
-            tokio::time::sleep(interval.min(deadline - now)).await;
+            tokio::time::sleep(interval.min(remaining)).await;
         }
     }
 
@@ -281,10 +328,32 @@ impl Client {
     ///
     /// The response status is `cancelling` for an in-flight job: poll it to
     /// read its final status.
+    ///
+    /// When the answer to a first attempt was lost and the API refuses the next
+    /// one, the job is read once: if it is `Cancelled`, the cancellation
+    /// succeeded and is returned without a `message`.
     pub async fn cancel_job(&self, job_id: &str) -> Result<CancelJobResponse> {
         check_id("job_id", job_id)?;
-        self.send(Method::DELETE, &["jobs", job_id], &[], None, Replay::Safe)
+        let failure = match self
+            .send_with_retries(Method::DELETE, &["jobs", job_id], &[], None, Replay::Safe)
             .await
+        {
+            Ok(cancelled) => return Ok(cancelled),
+            Err(failure) => failure,
+        };
+        // The API refuses to cancel a job twice.
+        if failure.maybe_processed && failure.error.status() == Some(400) {
+            if let Ok(job) = self.get_job(job_id).await {
+                if job.status == JobStatus::Cancelled {
+                    return Ok(CancelJobResponse {
+                        message: None,
+                        job_id: job.id,
+                        status: CancelStatus::Cancelled,
+                    });
+                }
+            }
+        }
+        Err(failure.error)
     }
 
     /// `POST /jobs/{id}/retry`: creates a new job from a `Failed`, `Warning` or
@@ -411,10 +480,30 @@ impl Client {
         body: Option<Vec<u8>>,
         replay: Replay,
     ) -> Result<T> {
+        self.send_with_retries(method, segments, query, body, replay)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn send_with_retries<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, String)],
+        body: Option<Vec<u8>>,
+        replay: Replay,
+    ) -> Result<T, Failure> {
         let url = self.endpoint(segments);
+        let endpoint = || format!("{method} {}", url.path());
+        let http = if method == Method::POST {
+            &self.http_post
+        } else {
+            &self.http
+        };
+        let mut maybe_processed = false;
         let mut retry = 0;
         loop {
-            let mut request = self.http.request(method.clone(), url.clone());
+            let mut request = http.request(method.clone(), url.clone());
             if !query.is_empty() {
                 request = request.query(query);
             }
@@ -424,41 +513,93 @@ impl Client {
                     .body(body.clone());
             }
 
-            let wait = match request.send().await {
-                Ok(response) => {
-                    let status = response.status();
-                    if status.is_success() {
-                        let bytes = response.bytes().await.map_err(Error::Transport)?;
-                        return serde_json::from_slice(&bytes).map_err(|source| Error::Decode {
-                            endpoint: format!("{method} {}", url.path()),
+            let (error, wait) = match exchange(request).await {
+                Answer::Success(status, Ok(body)) => {
+                    return serde_json::from_slice(&body).map_err(|source| Failure {
+                        error: Error::Decode {
+                            endpoint: endpoint(),
                             status: status.as_u16(),
                             source,
-                        });
-                    }
-                    let retry_after = response
-                        .headers()
-                        .get(RETRY_AFTER)
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(parse_retry_after);
-                    let bytes = response.bytes().await.unwrap_or_default();
-                    let error = ApiError::from_parts(status.as_u16(), retry_after, &bytes);
-                    match self.retry.delay_after_response(&error, retry, replay) {
-                        Some(wait) => wait,
-                        None => return Err(error.into()),
-                    }
+                        },
+                        maybe_processed,
+                    });
                 }
-                Err(error) => match self
-                    .retry
-                    .delay_after_transport_error(&error, retry, replay)
-                {
-                    Some(wait) => wait,
-                    None => return Err(Error::Transport(error)),
-                },
+                Answer::Success(status, Err(source)) if replay == Replay::JobCreation => {
+                    let error = Error::CreationResponseLost {
+                        endpoint: endpoint(),
+                        status: status.as_u16(),
+                        source,
+                    };
+                    (error, None)
+                }
+                Answer::Success(_, Err(error)) | Answer::Lost(error) => {
+                    let wait = self
+                        .retry
+                        .delay_after_transport_error(&error, retry, replay);
+                    (Error::Transport(error), wait)
+                }
+                Answer::Refused(error) => {
+                    let wait = self.retry.delay_after_response(&error, retry, replay);
+                    (error.into(), wait)
+                }
             };
+            let Some(wait) = wait else {
+                return Err(Failure {
+                    error,
+                    maybe_processed,
+                });
+            };
+            maybe_processed |= error.may_have_been_processed();
             tokio::time::sleep(wait).await;
             retry += 1;
         }
     }
+}
+
+/// The error of the last attempt.
+struct Failure {
+    error: Error,
+    /// An earlier attempt may have taken effect.
+    maybe_processed: bool,
+}
+
+/// What came back from one attempt.
+enum Answer {
+    /// A 2xx status, whose body can still be lost.
+    Success(StatusCode, reqwest::Result<Vec<u8>>),
+    Refused(ApiError),
+    /// No status arrived.
+    Lost(reqwest::Error),
+}
+
+/// Sends one request and reads its whole response.
+async fn exchange(request: RequestBuilder) -> Answer {
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => return Answer::Lost(error),
+    };
+    let status = response.status();
+    let header = |name| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    let retry_after = header(RETRY_AFTER).and_then(parse_retry_after);
+    let location = header(LOCATION)
+        .filter(|_| status.is_redirection())
+        .map(|location| match response.url().join(location) {
+            Ok(url) => url.into(),
+            Err(_) => location.to_owned(),
+        });
+    let body = response.bytes().await.map(Vec::from);
+    if status.is_success() {
+        return Answer::Success(status, body);
+    }
+    // The status of an error is enough to report it.
+    let body = body.unwrap_or_default();
+    let error = ApiError::from_parts(status.as_u16(), retry_after, &body);
+    Answer::Refused(error.with_location(location))
 }
 
 fn json_body<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
@@ -469,7 +610,9 @@ fn json_body<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 
 /// Rejects identifiers that would change the meaning of the URL path.
 fn check_id(name: &str, value: &str) -> Result<()> {
-    if value.trim().is_empty() || value == "." || value == ".." {
+    // URLs drop tabs and line breaks: ".\n." would end up as "..".
+    let sent = value.replace(['\t', '\n', '\r'], "");
+    if sent.trim().is_empty() || sent == "." || sent == ".." {
         return Err(Error::InvalidRequest(format!(
             "{name} must be a non-empty identifier"
         )));
@@ -483,7 +626,37 @@ mod tests {
 
     #[test]
     fn user_agent_names_the_sdk() {
-        assert_eq!(USER_AGENT, "tornado-sdk-rust/0.1.0");
+        assert_eq!(
+            USER_AGENT,
+            format!("tornado-sdk-rust/{}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn the_api_key_stays_on_its_origin() {
+        for (from, to, allowed) in [
+            ("https://api.test/a", "https://api.test/b", true),
+            ("https://api.test", "https://api.test:443", true),
+            ("http://api.test", "http://api.test/b", true),
+            ("http://api.test", "https://api.test", true),
+            ("http://api.test:8080", "https://api.test", true),
+            ("https://api.test", "http://api.test", false),
+            ("https://api.test", "http://api.test:443", false),
+            ("https://api.test", "https://api.test:8443", false),
+            ("http://api.test", "http://api.test:8080", false),
+            ("https://api.test", "https://other.test", false),
+            ("https://api.test", "https://api.test.other.test", false),
+            ("https://api.test", "https://sub.api.test", false),
+            ("http://api.test", "https://other.test", false),
+            ("https://api.test", "https://api.test@other.test", false),
+        ] {
+            let url = |text| Url::parse(text).unwrap();
+            assert_eq!(
+                may_receive_key(&url(from), &url(to)),
+                allowed,
+                "{from} to {to}"
+            );
+        }
     }
 
     #[test]

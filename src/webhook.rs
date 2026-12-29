@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::models::{BatchStatus, ClipFile, Failure, FailureKind, ProgressStage};
+use crate::models::{BatchStatus, ClipFile, ContentNotice, Failure, FailureKind, ProgressStage};
 
 /// Header carrying the key of an organization endpoint (Simple key mode).
 pub const WEBHOOK_KEY_HEADER: &str = "X-Tornado-Webhook-Key";
@@ -332,6 +332,11 @@ pub struct JobCompletedEvent {
     pub description: Option<String>,
     /// Release or upload date, ISO 8601.
     pub release_date: Option<String>,
+    /// Name of the source channel.
+    pub channel: Option<String>,
+    /// Set when the file does not start at the beginning of the video; not an error.
+    /// Boxed to keep the other [`WebhookEvent`]s small.
+    pub content_notice: Option<Box<ContentNotice>>,
     /// Storage key of the subtitles.
     pub subtitle_key: Option<String>,
     /// Delivery URL of the subtitles.

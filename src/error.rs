@@ -23,8 +23,23 @@ pub enum Error {
     #[error("HTTP transport error: {0}")]
     Transport(#[source] reqwest::Error),
 
+    /// The API confirmed a request that creates jobs, then the connection was
+    /// lost or timed out before their IDs arrived. Never retried, whatever the
+    /// [`RetryPolicy`](crate::RetryPolicy): the jobs exist. Look for them with
+    /// [`Client::list_jobs`](crate::Client::list_jobs).
+    #[error("{endpoint} answered HTTP {status}: the job was created, but its ID was lost with the rest of the response ({source}); look for it with `list_jobs` instead of sending the request again")]
+    CreationResponseLost {
+        /// Method and path of the request, for example `POST /jobs`.
+        endpoint: String,
+        /// HTTP status of the response.
+        status: u16,
+        /// Why the body could not be read.
+        #[source]
+        source: reqwest::Error,
+    },
+
     /// The API answered with a 2xx status but the body did not match the
-    /// documented shape.
+    /// documented shape. After a request that creates jobs, they exist.
     #[error("could not decode the response of {endpoint} (HTTP {status}): {source}")]
     Decode {
         /// Method and path of the request, for example `GET /jobs/{id}`.
@@ -75,7 +90,21 @@ impl Error {
 
     /// True when the request timed out on the client side.
     pub fn is_timeout(&self) -> bool {
-        matches!(self, Self::Transport(error) if error.is_timeout())
+        match self {
+            Self::Transport(error) | Self::CreationResponseLost { source: error, .. } => {
+                error.is_timeout()
+            }
+            _ => false,
+        }
+    }
+
+    /// True when the request may have taken effect despite this error.
+    pub(crate) fn may_have_been_processed(&self) -> bool {
+        match self {
+            Self::Api(error) => error.is_server_error(),
+            Self::Transport(error) => !error.is_connect(),
+            _ => false,
+        }
     }
 }
 
@@ -102,6 +131,7 @@ pub struct ApiError {
     body: Option<Value>,
     text: Option<String>,
     retry_after: Option<Duration>,
+    location: Option<String>,
 }
 
 /// Plain-text bodies longer than this are truncated in [`ApiError::text`].
@@ -120,6 +150,7 @@ impl ApiError {
             body: None,
             text: None,
             retry_after: retry_after_header,
+            location: None,
         };
         if body.iter().all(u8::is_ascii_whitespace) {
             return error;
@@ -151,6 +182,11 @@ impl ApiError {
             }
         }
         error
+    }
+
+    pub(crate) fn with_location(mut self, location: Option<String>) -> Self {
+        self.location = location;
+        self
     }
 
     /// HTTP status code, for example `429`.
@@ -185,6 +221,12 @@ impl ApiError {
         self.retry_after
     }
 
+    /// Address of a redirect that the client refused to follow: another origin
+    /// would receive the API key, or a `POST` would become a `GET`.
+    pub fn location(&self) -> Option<&str> {
+        self.location.as_deref()
+    }
+
     /// `401`: the API key is missing, unknown or revoked.
     pub fn is_unauthorized(&self) -> bool {
         self.status == 401
@@ -214,6 +256,12 @@ impl ApiError {
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Tornado API returned HTTP {}", self.status)?;
+        if let Some(location) = &self.location {
+            write!(
+                f,
+                ": redirect to {location} not followed, check the client's `base_url`"
+            )?;
+        }
         if let Some(code) = &self.code {
             write!(f, ": {code}")?;
         }
