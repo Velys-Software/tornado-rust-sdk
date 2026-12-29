@@ -137,7 +137,7 @@ The main fields of `Job` are:
 | `subtitle_url` | Delivery URL of the subtitles |
 | `thumbnail_url` | Delivery URL of the thumbnail |
 | `clip_files` | One entry per clip, in request order |
-| `content_notice` | Set when the file does not start at the beginning of the video |
+| `content_notice` | Set on a full-video job whose file starts later than the video, because the first part of a live replay could not be retrieved |
 | `reencoding_notice` | Set when the file was delivered without the conversion asked for |
 | `file_size` | Size of the delivered file, in bytes |
 | `error` | Human-readable reason; the text can change |
@@ -231,7 +231,7 @@ The option is `retry_job_creation_on_server_error`. Turning it on can create a j
 
 The wait doubles at each attempt, without random jitter. A `Retry-After` in seconds is respected; the date form is ignored. A delay above `max_retry_after` returns the error at once. `RetryPolicy::none()` disables retries.
 
-When the API accepted a creation but the answer was cut, nothing is sent again, whatever the policy. The error is `Error::CreationResponseLost`: find the job with `list_jobs`. The same holds for `Error::Decode` after a creation call.
+Once a success status has arrived for a creation, nothing is sent again, whatever the policy and even if the rest of the answer is cut. The error is `Error::CreationResponseLost`: find the job with `list_jobs`. The same holds for `Error::Decode` after a creation call.
 
 When the answer to `cancel_job` is lost, the next attempt can get a 400 because the first one worked. The job is then read once, and the call succeeds if it is `Cancelled`; `message` is `None` in that case.
 
