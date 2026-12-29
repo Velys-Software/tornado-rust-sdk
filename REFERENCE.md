@@ -1,6 +1,6 @@
 # Tornado Rust SDK reference
 
-Describes version 0.1.0 of the SDK.
+Describes version 0.1.1 of the SDK.
 
 This page lists the main types and methods of the SDK. For a guided introduction, read the [README](README.md). For the meaning of every API field, read the [API documentation](https://docs.tornadoapi.io).
 
@@ -24,11 +24,11 @@ This page lists the main types and methods of the SDK. For a guided introduction
 
 ```toml
 [dependencies]
-tornado-api = { git = "https://github.com/Velys-Software/tornado-rust-sdk", tag = "v0.1.0" }
+tornado-api = { git = "https://github.com/Velys-Software/tornado-rust-sdk", tag = "v0.1.1" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-- Crate `tornado-api`, imported as `tornado_api`, version 0.1.0, edition 2021.
+- Crate `tornado-api`, imported as `tornado_api`, version 0.1.1, edition 2021.
 - Asynchronous, based on `reqwest` with rustls, and on `tokio`.
 
 ## Client and options
@@ -137,6 +137,8 @@ The main fields of `Job` are:
 | `subtitle_url` | Delivery URL of the subtitles |
 | `thumbnail_url` | Delivery URL of the thumbnail |
 | `clip_files` | One entry per clip, in request order |
+| `content_notice` | Set when the file does not start at the beginning of the video |
+| `reencoding_notice` | Set when the file was delivered without the conversion asked for |
 | `file_size` | Size of the delivered file, in bytes |
 | `error` | Human-readable reason; the text can change |
 | `error_type` | `error` or `warning` |
@@ -172,13 +174,13 @@ The main fields of `Job` are:
 | `poll_interval` | 3 seconds; values under 100 ms are raised to 100 ms |
 | `timeout` | 10 minutes |
 
-When the time is over, the error is `Error::WaitTimeout`, with `job_id`, `last_status` and `timeout`. The job continues on the server.
+The limit is checked between two reads: a read in progress, with its retries, is not cut. When the time is over, the error is `Error::WaitTimeout`, with `job_id`, `last_status` and `timeout`. The job continues on the server.
 
 ## Bulk requests and batches
 
 A bulk request and a batch are different things:
 
-- A **bulk request** submits 1 to 100 URLs that share the same options. Its `batch_id` groups the jobs, but it cannot be read with `GET /batch/{id}`: follow each returned job ID. The API can accept only part of the list: compare the returned total with the number of URLs you sent. `rejected_jobs` in the response then gives the refused positions, from 0. This version does not expose that field.
+- A **bulk request** submits 1 to 100 URLs that share the same options. Its `batch_id` groups the jobs, but it cannot be read with `GET /batch/{id}`: follow each returned job ID. The API can accept only part of the list: compare the returned total with the number of URLs you sent. `rejected_jobs` then gives the positions, from 0, of the items to submit again. It is empty when every item was accepted.
 - A **batch** is created by the API when the URL of a job is a playlist, a channel or a Spotify show. It has its own status and counters. A video link that also names a playlist (`watch?v=…&list=PL…`) counts as a playlist: every video is downloaded, and each one is billed.
 
 | Batch status | Meaning |
@@ -198,12 +200,13 @@ There is no batch wait helper. Poll `get_batch` and test `Batch::is_done()`, whi
 |---|---|
 | `Api` | HTTP error; holds a boxed `ApiError` |
 | `Transport` | No usable HTTP response |
+| `CreationResponseLost` | The API confirmed a creation, but the answer was cut before the ID arrived |
 | `Decode` | A success response could not be decoded |
 | `InvalidRequest` | An argument was refused before sending |
 | `Config` | Invalid client configuration |
 | `WaitTimeout` | A wait reached its limit |
 
-`Error::api_error()`, `status()` and `is_timeout()` avoid a match. `ApiError` offers `status()`, `code()`, `message()`, `body()`, `text()`, `retry_after()`, `is_unauthorized()`, `is_forbidden()`, `is_not_found()`, `is_rate_limited()` and `is_server_error()`.
+`Error::api_error()`, `status()` and `is_timeout()` avoid a match. `ApiError` offers `status()`, `code()`, `message()`, `body()`, `text()`, `retry_after()`, `location()` (address of a redirect that was not followed), `is_unauthorized()`, `is_forbidden()`, `is_not_found()`, `is_rate_limited()` and `is_server_error()`.
 
 Branch on the status and on the failure kind, not on the text of the error.
 
@@ -221,15 +224,22 @@ Branch on the status and on the failure kind, not on the text of the error.
 |---|---|---|
 | 429 | retried | retried |
 | 5xx | retried | not retried, unless the option is on |
-| Timeout | retried | not retried, unless the option is on |
-| Connection lost after the request was sent | not retried | not retried |
+| Timeout, or connection lost after the request was sent | retried | not retried, unless the option is on |
 | Connection not opened | retried | retried |
+
+The option is `retry_job_creation_on_server_error`. Turning it on can create a job twice.
 
 The wait doubles at each attempt, without random jitter. A `Retry-After` in seconds is respected; the date form is ignored. A delay above `max_retry_after` returns the error at once. `RetryPolicy::none()` disables retries.
 
-The HTTP client keeps the default redirect behavior of `reqwest`: redirects are followed, to another host too, and the `x-api-key` header is sent along. Set `base_url` only to an address you trust.
+When the API accepted a creation but the answer was cut, nothing is sent again, whatever the policy. The error is `Error::CreationResponseLost`: find the job with `list_jobs`. The same holds for `Error::Decode` after a creation call.
 
-**Before you submit again after an error:** an error without a response does not prove that nothing was created. The API can keep creating jobs, for example for a long channel, after the client gave up. Look at `list_jobs` first, because a second submission is downloaded and billed too.
+When the answer to `cancel_job` is lost, the next attempt can get a 400 because the first one worked. The job is then read once, and the call succeeds if it is `Cancelled`; `message` is `None` in that case.
+
+Redirects are followed, up to 10, only within the same origin (scheme, host and port), or from HTTP to HTTPS on the same host. A `POST` answered with 301, 302 or 303 is not followed, because it would become a `GET`. A redirect that is not followed is returned as `Error::Api`, and `location()` gives its address. Nothing is sent to its target.
+
+**Before you submit again after an error:** an error without a response does not prove that nothing was created. The API can keep creating jobs, for example for a long channel, after the client gave up. Look at `list_jobs` first, because a second submission is downloaded and billed too. The jobs of a batch carry its batch ID.
+
+**Large playlists, channels and shows** can take minutes to list, and the API answers only once the list is complete. Use a client built with `.timeout(Duration::from_secs(120))` for that call. Beyond about 2 minutes, a gateway can answer 5xx while the batch is still being created.
 
 The end of a wait does not stop the job: it continues on the server. [Cancelling a job](https://docs.tornadoapi.io/api-reference/jobs/cancel) while it downloads is billed for the data already downloaded.
 
@@ -305,8 +315,8 @@ let request = BulkJobsRequest::new([
 .folder("my-folder");
 let bulk = client.create_bulk_jobs(&request).await?;
 println!("{:?}", bulk.job_ids);
-if bulk.total_jobs < 2 {
-    eprintln!("some URLs were refused");
+for position in bulk.rejected_jobs {
+    eprintln!("submit again: {}", request.jobs[position].url);
 }
 ```
 
@@ -337,9 +347,10 @@ A complete program is in [`examples/wait_for_job.rs`](examples/wait_for_job.rs).
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
 
-Tests use `wiremock`, a local mock server, and never call the real API.
+Tests use `wiremock`, a local mock server, and never call the real API. `tests/documented_fields.rs` compares the types with the fields of the API documentation, and `tests/readme.rs` checks the README. GitHub Actions runs these checks on Rust 1.88 and on the latest stable version.
 
 | File | Content |
 |---|---|
@@ -349,8 +360,8 @@ Tests use `wiremock`, a local mock server, and never call the real API.
 | `src/retry.rs` | `RetryPolicy` |
 | `src/secret.rs` | `SecretString` |
 | `src/webhook.rs` | Webhook helpers |
-| `tests/endpoints.rs`, `tests/resilience.rs`, `tests/webhooks.rs` | Integration tests |
+| `tests/documented_fields.rs`, `tests/readme.rs`, `tests/endpoints.rs`, `tests/resilience.rs`, `tests/webhooks.rs` | Integration tests |
 
 ## Publishing
 
-The current distribution is the Git tag `v0.1.0`; the README announces a registry package for later. Change the version in `Cargo.toml`, run the three commands above, then create the tag. The repository contains no release automation.
+The SDK is distributed by Git tags, such as `v0.1.1`; the README announces a registry package for later. Change the version in `Cargo.toml`, run the commands above, then create the tag. The repository contains no release automation.
